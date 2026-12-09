@@ -1,0 +1,59 @@
+@startuml
+hide footbox
+skinparam defaultFontName Arial
+skinparam defaultFontSize 14
+skinparam sequence {
+  ArrowColor #243851
+  LifeLineBorderColor #8294A9
+  ParticipantBackgroundColor #EBF3FA
+  ParticipantBorderColor #8294A9
+  GroupBackgroundColor #F0F5FA
+}
+participant "Лаборатория" as Lab
+participant "Backend" as BE
+participant "Клиническая\nсистема" as CS
+database "БД" as DB
+actor "Врач /\nоператор" as Staff
+participant "Рабочее\nместо" as Desk
+participant "Приложение" as App
+actor "Пациент" as P
+
+Lab ->> BE : I1 async: resultEvent\nsourceId, eventId, resultKey, revision,\npatientRef, clinicalStatus, readyAt, payload
+BE -> DB : I9 tx: записать событие в inbox\nUNIQUE (sourceId, eventId)
+BE --> Lab : I1 sync: ACK\nпосле сохранения
+note over BE, DB
+  Идентичный повтор получает ACK без новой обработки.
+  Обработка нового события идет из inbox.
+end note
+BE -> CS : I2 sync: resolve(patientRef)
+CS --> BE : clinicPatientId, matchStatus
+alt Неоднозначное сопоставление или конфликт данных
+  BE -> DB : I9 tx: caseId, eventId, reason, OPEN; блокировка показа
+  Staff -> Desk : I7 manual: проверить\ncaseId (уполномоченный сотрудник)
+  Desk -> BE : I8 sync: resolveCase(caseId, decision, clinicPatientId)
+  BE -> DB : I9 tx: записать решение и аудит;\nпри подтверждении вернуть событие в обработку
+  note over BE, DB : До успешной повторной проверки результат скрыт.
+else Сопоставление и источники подтверждены
+  BE -> CS : I3 sync: getPublicationPolicy\n(resultKey, clinicPatientId)
+  CS --> BE : publicationPolicy
+  BE -> DB : I9 tx: сохранить версию, выбрать актуальную,\nприменить правило публикации, записать аудит
+  alt Нужна консультация
+    BE -> DB : I9: HELD, holdStartedAt, reviewDueAt
+    P -> App : I4 manual: открыть раздел
+    App -> BE : I5 sync: список результатов (сессия)
+    BE --> App : IN_PROGRESS, без содержания
+    Staff -> Desk : I7 manual: подтвердить\nконсультацию (врач)
+    Desk -> BE : I8 sync: releaseHold(resultId, versionId, commandId)
+    BE -> CS : I3 sync: подтвердить консультацию\nи актуальное правило (resultKey, clinicPatientId)
+    CS --> BE : consultationStatus, publicationPolicy
+    BE -> DB : I9 tx: проверить версию и условия;\nпри разрешении PUBLISHED + аудит
+  else Готов и разрешен к публикации
+    note over BE, DB : PUBLISHED при сохранении версии.
+  end
+  P -> App : I4 manual: открыть\nопубликованный результат
+  App -> BE : I5 sync: GET resultId (сессия)
+  BE -> DB : I9 tx: проверить владельца и публикацию;\nпрочитать актуальную версию и записать просмотр
+  BE --> App : resultId, revision, clinicalStatus, payload
+  App --> P : Показать актуальный\nрезультат
+end
+@enduml
